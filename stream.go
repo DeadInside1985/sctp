@@ -329,6 +329,9 @@ func (s *Stream) WriteSCTP(payload []byte, ppi PayloadProtocolIdentifier) (int, 
 	n := len(payload)
 	err := s.association.sendPayloadData(s.writeDeadline.Context(), chunks)
 	if err != nil {
+		for _, chunk := range chunks {
+			chunk.releaseFrameFragment()
+		}
 		s.rollbackWrite(chunks, unordered, uint64(len(payload)))
 		n = 0
 	}
@@ -375,6 +378,11 @@ func (s *Stream) SetDeadline(t time.Time) error {
 	return s.SetWriteDeadline(t)
 }
 
+const mediaFrameSize = 16 * 1024
+
+// Shared across streams. At most 16 MiB can remain idle after a burst.
+var idleMediaFrames = make(chan *[mediaFrameSize]byte, 1024)
+
 func (s *Stream) packetize(raw []byte, ppi PayloadProtocolIdentifier) ([]*chunkPayloadData, bool) {
 	s.association.lock.RLock()
 	useInterleaving, maxPayloadSize := s.association.useInterleaving, s.association.maxPayloadSize
@@ -402,6 +410,27 @@ func (s *Stream) packetize(raw []byte, ppi PayloadProtocolIdentifier) ([]*chunkP
 	}
 
 	var chunks []*chunkPayloadData
+	var descriptors []chunkPayloadData
+	var payload []byte
+	var frame *[mediaFrameSize]byte
+	// A media frame usually spans several SCTP fragments. Keep one owned copy
+	// through ACK/retransmission. Limit shared backing storage to 16 KiB.
+	if maxPayloadSize > 0 && len(raw) <= mediaFrameSize && remaining > maxPayloadSize {
+		n := 1 + (remaining-1)/maxPayloadSize
+		descriptors = make([]chunkPayloadData, n)
+		chunks = make([]*chunkPayloadData, 0, n)
+		if len(raw) >= 15*1024 {
+			select {
+			case frame = <-idleMediaFrames:
+			default:
+				frame = new([mediaFrameSize]byte)
+			}
+			payload = frame[:len(raw)]
+		} else {
+			payload = make([]byte, len(raw))
+		}
+		copy(payload, raw)
+	}
 	var head *chunkPayloadData
 	fsn := uint32(0)
 	for remaining != 0 {
@@ -409,10 +438,18 @@ func (s *Stream) packetize(raw []byte, ppi PayloadProtocolIdentifier) ([]*chunkP
 
 		// Copy the userdata since we'll have to store it until acked
 		// and the caller may re-use the buffer in the mean time
-		userData := make([]byte, fragmentSize)
-		copy(userData, raw[offset:offset+fragmentSize])
-
-		chunk := &chunkPayloadData{
+		end := offset + fragmentSize
+		var userData []byte
+		var chunk *chunkPayloadData
+		if descriptors != nil {
+			chunk = &descriptors[len(chunks)]
+			userData = payload[offset:end:end]
+		} else {
+			chunk = new(chunkPayloadData)
+			userData = make([]byte, fragmentSize)
+			copy(userData, raw[offset:end])
+		}
+		*chunk = chunkPayloadData{
 			associationGeneration:  s.associationGeneration,
 			stream:                 s,
 			streamIdentifier:       s.streamIdentifier,
@@ -435,6 +472,10 @@ func (s *Stream) packetize(raw []byte, ppi PayloadProtocolIdentifier) ([]*chunkP
 
 		if head == nil {
 			head = chunk
+			if frame != nil {
+				head.sendFrame = frame
+				head.frameFragments = uint16(len(descriptors)) // bounded by mediaFrameSize
+			}
 		}
 
 		chunks = append(chunks, chunk)

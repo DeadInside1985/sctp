@@ -1237,9 +1237,11 @@ loop:
 	for {
 		rawPackets, ok := a.gatherOutbound()
 
-		for _, raw := range rawPackets {
+		for i, raw := range rawPackets {
 			isAbortPacket := len(raw) > int(commonHeaderSize) && raw[commonHeaderSize] == byte(ctAbort)
 			_, err := a.netConn.Write(raw)
+			releaseOutboundPacket(raw)
+			rawPackets[i] = nil
 			if isAbortPacket {
 				a.abortSentOnce.Do(func() { close(a.abortSentCh) })
 			}
@@ -1249,6 +1251,9 @@ loop:
 				}
 				a.log.Debugf("[%s] writeLoop ended", a.name)
 
+				for _, unsent := range rawPackets[i+1:] {
+					releaseOutboundPacket(unsent)
+				}
 				// A write failure may be one-sided, leaving readLoop blocked in
 				// Read. Close the transport so association teardown can finish.
 				_ = a.closeNetConn()
@@ -1342,7 +1347,7 @@ func (a *Association) marshalPacket(p *packet) ([]byte, error) {
 	// Replies to a restarting peer cannot use the old peer's checksum negotiation.
 	// INIT and COOKIE ECHO also always carry a real CRC32c checksum.
 	// https://www.rfc-editor.org/rfc/rfc9653.html#section-5.2
-	return p.marshal(p.verificationTag != a.peerVerificationTag || !a.sendZeroChecksum || chunkMandatoryChecksum(p.chunks))
+	return p.marshalOutbound(p.verificationTag != a.peerVerificationTag || !a.sendZeroChecksum || chunkMandatoryChecksum(p.chunks))
 }
 
 func (a *Association) unmarshalPacket(raw []byte) (*packet, error) {
@@ -2974,6 +2979,8 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 				deliveredFound = true
 			}
 		}
+
+		chunkPayload.releaseFrameFragment()
 
 		if a.inFastRecovery && chunkPayload.tsn == a.fastRecoverExitPoint {
 			a.log.Debugf("[%s] exit fast-recovery", a.name)

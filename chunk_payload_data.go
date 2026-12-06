@@ -70,20 +70,44 @@ type chunkPayloadData struct {
 	missIndicator uint32
 
 	// Partial-reliability parameters used only by sender
-	since        time.Time
-	nSent        uint32 // number of transmission made for this chunk
-	_abandoned   bool
-	_allInflight bool // valid only with the first fragment
+	since          time.Time
+	nSent          uint32 // number of transmission made for this chunk
+	_abandoned     bool
+	_allInflight   bool   // valid only with the first fragment
+	frameFragments uint16 // unreleased payloads, tracked on the head only
 
 	// Retransmission flag set when T1-RTX timeout occurred and this
 	// chunk is still in the inflight queue
 	retransmit bool
 
-	head *chunkPayloadData // link to the head of the fragment
+	head      *chunkPayloadData     // link to the head of the fragment
+	sendFrame *[mediaFrameSize]byte // owned by the head until every fragment is released
 
 	rackPrev   *chunkPayloadData
 	rackNext   *chunkPayloadData
 	rackInList bool
+}
+
+// Release an outgoing fragment after acknowledgment or rejection of an
+// unpublished write. After publication all calls hold the association lock.
+func (p *chunkPayloadData) releaseFrameFragment() {
+	head := p
+	if p.head != nil {
+		head = p.head
+	}
+	if head.sendFrame == nil || len(p.userData) == 0 {
+		return
+	}
+	p.userData = []byte{} // nil is reserved for stream reset markers
+	head.frameFragments--
+	if head.frameFragments == 0 {
+		buf := head.sendFrame
+		head.sendFrame = nil
+		select {
+		case idleMediaFrames <- buf:
+		default:
+		}
+	}
 }
 
 func (p *chunkPayloadData) StreamIdentifier() uint16 {
@@ -193,68 +217,44 @@ func (p *chunkPayloadData) unmarshal(raw []byte) error {
 	return nil
 }
 
-func (p *chunkPayloadData) marshal() ([]byte, error) { //nolint:cyclop
-	if p.isIData() { //nolint:nestif
-		payRaw := make([]byte, iDataHeaderSize+len(p.userData))
-
-		binary.BigEndian.PutUint32(payRaw[0:], p.tsn)
-		binary.BigEndian.PutUint16(payRaw[4:], p.streamIdentifier)
-		binary.BigEndian.PutUint16(payRaw[6:], 0)
-		binary.BigEndian.PutUint32(payRaw[8:], p.messageIdentifier)
-		if p.beginningFragment {
-			binary.BigEndian.PutUint32(payRaw[12:], uint32(p.payloadType))
-		} else {
-			binary.BigEndian.PutUint32(payRaw[12:], p.fragmentSequenceNumber)
-		}
-		copy(payRaw[iDataHeaderSize:], p.userData)
-
-		flags := uint8(0)
-		if p.endingFragment {
-			flags = 1
-		}
-		if p.beginningFragment {
-			flags |= 1 << 1
-		}
-		if p.unordered {
-			flags |= 1 << 2
-		}
-		if p.immediateSack {
-			flags |= 1 << 3
-		}
-
-		p.chunkHeader.flags = flags
-		p.chunkHeader.typ = ctIData
-		p.chunkHeader.raw = payRaw
-
-		return p.chunkHeader.marshal()
-	}
-
-	payRaw := make([]byte, payloadDataHeaderSize+len(p.userData))
-
-	binary.BigEndian.PutUint32(payRaw[0:], p.tsn)
-	binary.BigEndian.PutUint16(payRaw[4:], p.streamIdentifier)
-	binary.BigEndian.PutUint16(payRaw[6:], p.streamSequenceNumber)
-	binary.BigEndian.PutUint32(payRaw[8:], uint32(p.payloadType))
-	copy(payRaw[payloadDataHeaderSize:], p.userData)
-
-	flags := uint8(0)
+func (p *chunkPayloadData) writeValue(value []byte) (chunkType, uint8) {
+	var flags uint8
 	if p.endingFragment {
-		flags = 1
+		flags |= payloadDataEndingFragmentBitmask
 	}
 	if p.beginningFragment {
-		flags |= 1 << 1
+		flags |= payloadDataBeginingFragmentBitmask
 	}
 	if p.unordered {
-		flags |= 1 << 2
+		flags |= payloadDataUnorderedBitmask
 	}
 	if p.immediateSack {
-		flags |= 1 << 3
+		flags |= payloadDataImmediateSACK
 	}
 
-	p.chunkHeader.flags = flags
-	p.chunkHeader.typ = ctPayloadData
-	p.chunkHeader.raw = payRaw
+	binary.BigEndian.PutUint32(value, p.tsn)
+	binary.BigEndian.PutUint16(value[4:], p.streamIdentifier)
+	if p.isIData() {
+		binary.BigEndian.PutUint16(value[6:], 0)
+		binary.BigEndian.PutUint32(value[8:], p.messageIdentifier)
+		if p.beginningFragment {
+			binary.BigEndian.PutUint32(value[12:], uint32(p.payloadType))
+		} else {
+			binary.BigEndian.PutUint32(value[12:], p.fragmentSequenceNumber)
+		}
+		copy(value[iDataHeaderSize:], p.userData)
+		return ctIData, flags
+	}
+	binary.BigEndian.PutUint16(value[6:], p.streamSequenceNumber)
+	binary.BigEndian.PutUint32(value[8:], uint32(p.payloadType))
+	copy(value[payloadDataHeaderSize:], p.userData)
+	return ctPayloadData, flags
+}
 
+func (p *chunkPayloadData) marshal() ([]byte, error) {
+	value := make([]byte, p.chunkSize()-chunkHeaderSize)
+	p.typ, p.flags = p.writeValue(value)
+	p.raw = value
 	return p.chunkHeader.marshal()
 }
 

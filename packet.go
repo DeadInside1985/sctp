@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"strings"
+	"sync"
 )
 
 // Create the crc32 table we'll use for the checksum.
@@ -172,7 +173,46 @@ func (p *packet) unmarshal(doChecksum bool, raw []byte) error { //nolint:cyclop
 }
 
 func (p *packet) marshal(doChecksum bool) ([]byte, error) {
-	raw := make([]byte, packetHeaderSize)
+	return p.encode(doChecksum, nil)
+}
+
+// Only the association send path uses the direct encoding. The general
+// marshal path keeps the chunk-header state populated by chunk.marshal.
+func (p *packet) marshalOutbound(doChecksum bool) ([]byte, error) {
+	var data *chunkPayloadData
+	if len(p.chunks) == 1 {
+		data, _ = p.chunks[0].(*chunkPayloadData)
+	}
+	return p.encode(doChecksum, data)
+}
+
+// Raw outbound datagrams are exclusively owned by writeLoop. This class
+// fits the default 1191-byte SCTP MTU without padding short control packets.
+const outboundBufferSize = 1280
+
+var outboundBufferPool = sync.Pool{New: func() any { return new([outboundBufferSize]byte) }}
+
+// Every raw slice in a gathered batch has independent backing storage.
+// An ordinary fresh allocation of exactly this capacity is also reusable.
+func releaseOutboundPacket(raw []byte) {
+	if cap(raw) == outboundBufferSize {
+		outboundBufferPool.Put((*[outboundBufferSize]byte)(raw[:outboundBufferSize]))
+	}
+}
+
+func (p *packet) encode(doChecksum bool, data *chunkPayloadData) ([]byte, error) {
+	size := packetHeaderSize
+	if data != nil {
+		length := data.chunkSize()
+		size += length + getPadding(length)
+	}
+	var raw []byte
+	if data != nil && size >= 1024 && size <= outboundBufferSize {
+		buf := outboundBufferPool.Get().(*[outboundBufferSize]byte)
+		raw = buf[:size]
+	} else {
+		raw = make([]byte, size)
+	}
 
 	// Populate static headers
 	// 8-12 is Checksum which will be populated when packet is complete
@@ -181,16 +221,28 @@ func (p *packet) marshal(doChecksum bool) ([]byte, error) {
 	binary.BigEndian.PutUint32(raw[4:], p.verificationTag)
 
 	// Populate chunks
-	for _, c := range p.chunks {
-		chunkRaw, err := c.marshal()
-		if err != nil {
-			return nil, err
-		}
-		raw = append(raw, chunkRaw...) //nolint:makezero // todo:fix
+	if data != nil {
+		// A single DATA or I-DATA chunk is the common media packet. Encode
+		// straight into the final owned datagram, including its zero padding.
+		length := data.chunkSize()
+		clear(raw[8:packetHeaderSize])       // zero checksum when CRC is disabled
+		clear(raw[packetHeaderSize+length:]) // a recycled packet may have nonzero padding
+		dest := raw[packetHeaderSize : packetHeaderSize+length]
+		typ, flags := data.writeValue(dest[chunkHeaderSize:])
+		dest[0], dest[1] = byte(typ), flags
+		binary.BigEndian.PutUint16(dest[2:], uint16(length)) //nolint:gosec // G115
+	} else {
+		for _, c := range p.chunks {
+			chunkRaw, err := c.marshal()
+			if err != nil {
+				return nil, err
+			}
+			raw = append(raw, chunkRaw...) //nolint:makezero // todo:fix
 
-		paddingNeeded := getPadding(len(raw))
-		if paddingNeeded != 0 {
-			raw = append(raw, make([]byte, paddingNeeded)...) //nolint:makezero // todo:fix
+			paddingNeeded := getPadding(len(raw))
+			if paddingNeeded != 0 {
+				raw = append(raw, make([]byte, paddingNeeded)...) //nolint:makezero // todo:fix
+			}
 		}
 	}
 
